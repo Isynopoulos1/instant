@@ -47,6 +47,13 @@
   const FOV       = Math.PI / 3;         // 60° field of view
   const HALF_TAN  = Math.tan(FOV / 2);   // tan(30°) ≈ 0.577
 
+  // ─── Enemy sprite offscreen canvas (64 × 128) ────────────────────────────
+  const SW = 64, SH = 128;
+  const spriteCanvas = document.createElement('canvas');
+  spriteCanvas.width = SW; spriteCanvas.height = SH;
+  const sCtx = spriteCanvas.getContext('2d');
+  let enemySpriteHitState = false;
+
   // ─── Map (0 = floor, 1 = wall)  20 × 16 ─────────────────────────────────
   const MAP = [
     [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
@@ -70,19 +77,21 @@
   const MH = MAP.length;     // 16
 
   // ─── Game state ──────────────────────────────────────────────────────────
-  let state      = 'playing';  // 'playing' | 'won' | 'lost'
-  let hitFlash   = 0;
-  let muzzleFlash = 0;
+  let state        = 'playing';  // 'playing' | 'won' | 'lost'
+  let hitFlash     = 0;
+  let muzzleFlash  = 0;
+  let survivalTick = 0;   // increments every frame while playing
+  let dangerPulse  = 0;   // drives the DANGER indicator
 
   // ─── Player ──────────────────────────────────────────────────────────────
-  const P = { x: 2.5, y: 2.5, a: 0, hp: 100, ammo: 50, sCool: 0, score: 0 };
+  const P = { x: 2.5, y: 2.5, a: 0, hp: 100, maxHp: 100, ammo: 50, sCool: 0, score: 0 };
 
-  // ─── Enemy ───────────────────────────────────────────────────────────────
+  // ─── Enemy (hard difficulty) ──────────────────────────────────────────────
   const E = {
     x: 17.5, y: 13.5, a: Math.PI,
-    hp: 100, alive: true,
-    spd: 0.022,
-    sCool: 0, sInterval: 100,
+    hp: 150, maxHp: 150, alive: true,
+    spd: 0.042,                   // was 0.022 — much faster
+    sCool: 0, sInterval: 50,      // was 100 — shoots twice as fast
     st: 'patrol',
     ptAngle: Math.PI, ptTimer: 80,
     hitFlash: 0,
@@ -162,8 +171,9 @@
   function enemyShoot() {
     if (!E.alive || E.sCool > 0) return;
     E.sCool = E.sInterval;
-    const a = Math.atan2(P.y - E.y, P.x - E.x) + (Math.random() - 0.5) * 0.2;
-    bullets.push({ x: E.x, y: E.y, dx: Math.cos(a) * 0.13, dy: Math.sin(a) * 0.13, own: 'e', life: 85 });
+    // Tighter spread (0.08 rad vs old 0.20) — much more accurate
+    const a = Math.atan2(P.y - E.y, P.x - E.x) + (Math.random() - 0.5) * 0.08;
+    bullets.push({ x: E.x, y: E.y, dx: Math.cos(a) * 0.19, dy: Math.sin(a) * 0.19, own: 'e', life: 90 });
   }
 
   // ─── Enemy AI ────────────────────────────────────────────────────────────
@@ -172,12 +182,13 @@
     const dd  = dist(P.x, P.y, E.x, E.y);
     const los = hasLOS(E.x, E.y, P.x, P.y);
 
-    E.st = (dd < 14 && los) ? 'attack' : dd < 16 ? 'chase' : 'patrol';
+    // Wider detection range (was 14/16) — always hunting
+    E.st = (dd < 20 && los) ? 'attack' : dd < 22 ? 'chase' : 'patrol';
 
     if (E.st === 'attack' || E.st === 'chase') {
       const ta = Math.atan2(P.y - E.y, P.x - E.x);
       E.a = ta;
-      if (dd > 3.5) {
+      if (dd > 5.0) {    // keeps more distance — harder to get close
         const nx = E.x + Math.cos(ta) * E.spd;
         const ny = E.y + Math.sin(ta) * E.spd;
         if (!isWall(nx, E.y)) E.x = nx;
@@ -222,8 +233,8 @@
       }
 
       if (b.own === 'e' && dist(b.x, b.y, P.x, P.y) < 0.35) {
-        P.hp -= 15;
-        hitFlash = 15;
+        P.hp -= 22;    // was 15 — hits harder
+        hitFlash = 18;
         bullets.splice(i, 1);
         if (P.hp <= 0) { P.hp = 0; state = 'lost'; }
         continue;
@@ -251,9 +262,14 @@
     }
 
     if (K.Space) playerShoot();
-    if (P.sCool > 0)    P.sCool--;
+    if (P.sCool > 0)     P.sCool--;
     if (muzzleFlash > 0) muzzleFlash--;
-    if (hitFlash > 0)   hitFlash--;
+    if (hitFlash > 0)    hitFlash--;
+    survivalTick++;
+
+    // Danger pulse when enemy has line-of-sight and is attacking
+    if (E.alive && E.st === 'attack') dangerPulse = Math.min(dangerPulse + 3, 60);
+    else dangerPulse = Math.max(0, dangerPulse - 2);
   }
 
   // ─── Render: walls ───────────────────────────────────────────────────────
@@ -304,6 +320,161 @@
     return { tY, scX: (W / 2 * (1 + tX / tY)) | 0 };
   }
 
+  // ─── Enemy sprite: prerender detailed soldier onto offscreen canvas ────────
+  function prerenderEnemy() {
+    const hf = E.hitFlash > 0;
+    sCtx.clearRect(0, 0, SW, SH);
+    const sc = sCtx;
+    const C = hf ? (() => '#fff') : (x => x);  // colour passthrough / flash override
+
+    // ── Helmet ──────────────────────────────────────────────────────────────
+    sc.fillStyle = C('#1c2116');
+    sc.beginPath(); sc.arc(32, 18, 17, Math.PI, 0); sc.closePath(); sc.fill();
+    sc.fillRect(13, 14, 38, 8);
+    sc.fillStyle = C('#151a10');
+    sc.fillRect(10, 20, 44, 4);                    // brim
+    sc.fillStyle = C('#0d1009');
+    sc.fillRect(26, 7, 12, 10);                    // NVG mount block
+    if (!hf) {
+      sc.fillStyle = 'rgba(40,200,60,0.9)';
+      sc.beginPath(); sc.ellipse(28, 12, 4, 3.5, 0, 0, Math.PI*2); sc.fill();
+      sc.beginPath(); sc.ellipse(36, 12, 4, 3.5, 0, 0, Math.PI*2); sc.fill();
+      sc.fillStyle = 'rgba(120,255,120,0.6)';
+      sc.beginPath(); sc.ellipse(28, 12, 2, 1.8, 0, 0, Math.PI*2); sc.fill();
+      sc.beginPath(); sc.ellipse(36, 12, 2, 1.8, 0, 0, Math.PI*2); sc.fill();
+    }
+    sc.fillStyle = C('#1a1e14');                   // chin-strap tabs
+    sc.fillRect(12, 22, 5, 8); sc.fillRect(47, 22, 5, 8);
+
+    // ── Face / balaclava ────────────────────────────────────────────────────
+    sc.fillStyle = C('#141414');
+    sc.fillRect(15, 22, 34, 20);
+    if (!hf) {
+      sc.fillStyle = 'rgba(200,0,0,0.28)';         // red eye glow
+      sc.fillRect(14, 23, 18, 11); sc.fillRect(32, 23, 18, 11);
+      sc.fillStyle = '#3a0000';                    // eye socket shadow
+      sc.fillRect(16, 25, 13, 7); sc.fillRect(35, 25, 13, 7);
+      sc.fillStyle = '#ff0000';                    // bright red iris
+      sc.fillRect(18, 26, 9, 5);  sc.fillRect(37, 26, 9, 5);
+      sc.fillStyle = '#ff9999';                    // eye highlight
+      sc.fillRect(22, 27, 2, 2);  sc.fillRect(41, 27, 2, 2);
+    }
+    sc.fillStyle = C('#0f0f0f');                   // respirator mask
+    sc.fillRect(18, 32, 28, 10);
+    if (!hf) {
+      sc.fillStyle = '#1e1e1e';
+      for (let i = 0; i < 4; i++) {
+        sc.fillRect(20 + i*5, 34, 3, 2);
+        sc.fillRect(20 + i*5, 37, 3, 2);
+      }
+    }
+
+    // ── Neck ────────────────────────────────────────────────────────────────
+    sc.fillStyle = C('#181818');
+    sc.fillRect(26, 42, 12, 8);
+
+    // ── Shoulder armour pads ────────────────────────────────────────────────
+    sc.fillStyle = C('#272c20');
+    sc.fillRect(4, 44, 22, 17); sc.fillRect(38, 44, 22, 17);
+    sc.fillStyle = C('#323a26');                   // top bevel
+    sc.fillRect(4, 44, 22, 4);  sc.fillRect(38, 44, 22, 4);
+    sc.fillStyle = C('#1a1f14');                   // bottom edge
+    sc.fillRect(4, 58, 22, 3);  sc.fillRect(38, 58, 22, 3);
+
+    // ── Tactical vest / chest ────────────────────────────────────────────────
+    sc.fillStyle = C('#1d1e17');
+    sc.fillRect(13, 50, 38, 26);
+    sc.fillStyle = C('#252720');                   // left chest plate
+    sc.fillRect(14, 51, 17, 22);
+    sc.fillStyle = C('#22231c');                   // right chest plate
+    sc.fillRect(32, 51, 17, 22);
+    sc.fillStyle = C('#101010');                   // centre seam
+    sc.fillRect(31, 51, 2, 22);
+    if (!hf) {
+      sc.fillStyle = '#191a13';                    // MOLLE webbing straps
+      for (let i = 0; i < 3; i++) {
+        sc.fillRect(14, 56 + i*6, 14, 2);
+        sc.fillRect(32, 56 + i*6, 14, 2);
+      }
+    }
+    sc.fillStyle = C('#1a1b14');                   // side pouches
+    sc.fillRect(4, 56, 11, 15); sc.fillRect(49, 56, 11, 15);
+
+    // ── Utility belt ────────────────────────────────────────────────────────
+    sc.fillStyle = C('#18180d');
+    sc.fillRect(13, 76, 38, 7);
+    sc.fillStyle = C('#2e2e1e');                   // buckle centre
+    sc.fillRect(28, 76, 8, 7);
+
+    // ── Left arm (hanging at side) ───────────────────────────────────────────
+    sc.fillStyle = C('#1e1f18');
+    sc.fillRect(4, 50, 11, 28);
+    sc.fillStyle = C('#191a13');
+    sc.fillRect(5, 76, 9, 14);
+    sc.fillStyle = C('#0e0e0e');                   // glove
+    sc.fillRect(5, 88, 9, 8);
+
+    // ── Right arm (raised, holding gun) ─────────────────────────────────────
+    sc.fillStyle = C('#1e1f18');
+    sc.fillRect(49, 50, 11, 23);
+    sc.fillStyle = C('#191a13');
+    sc.fillRect(49, 71, 10, 14);
+    sc.fillStyle = C('#0e0e0e');                   // glove
+    sc.fillRect(49, 83, 10, 8);
+
+    // ── Assault rifle ────────────────────────────────────────────────────────
+    sc.fillStyle = C('#2b2b2b');                   // receiver body
+    sc.fillRect(47, 67, 17, 12);
+    sc.fillStyle = C('#1c1c1c');                   // barrel
+    sc.fillRect(57, 69, 7, 6);
+    sc.fillStyle = C('#111');                      // muzzle
+    sc.fillRect(62, 70, 2, 4);
+    sc.fillStyle = C('#222');                      // stock
+    sc.fillRect(44, 68, 7, 10);
+    sc.fillStyle = C('#181818');                   // pistol grip
+    sc.fillRect(54, 78, 6, 11);
+    sc.fillStyle = C('#1a1a1a');                   // trigger guard arc
+    sc.fillRect(51, 77, 5, 5);
+    sc.fillStyle = C('#1f1f1f');                   // magazine
+    sc.fillRect(55, 76, 6, 12);
+    sc.fillStyle = C('#303030');                   // top rail / scope mount
+    sc.fillRect(49, 63, 14, 5);
+    if (!hf) {
+      sc.fillStyle = 'rgba(40,60,220,0.75)';      // scope lens blue tint
+      sc.fillRect(51, 64, 5, 3);
+    }
+
+    // ── Legs ─────────────────────────────────────────────────────────────────
+    sc.fillStyle = C('#191e13');
+    sc.fillRect(11, 83, 18, 22); sc.fillRect(35, 83, 18, 22);
+    sc.fillStyle = C('#131810');                   // cargo pockets
+    sc.fillRect(11, 87, 10, 13); sc.fillRect(43, 87, 10, 13);
+    if (!hf) {
+      sc.fillStyle = '#1d2218';                    // pocket outline
+      sc.fillRect(11, 87, 10, 1); sc.fillRect(11, 99, 10, 1);
+      sc.fillRect(11, 87, 1, 13); sc.fillRect(20, 87, 1, 13);
+      sc.fillRect(43, 87, 10, 1); sc.fillRect(43, 99, 10, 1);
+      sc.fillRect(43, 87, 1, 13); sc.fillRect(52, 87, 1, 13);
+    }
+    sc.fillStyle = C('#2a2e22');                   // knee pads
+    sc.fillRect(11, 103, 18, 7); sc.fillRect(35, 103, 18, 7);
+    sc.fillStyle = C('#161b11');                   // shins
+    sc.fillRect(12, 110, 16, 13); sc.fillRect(36, 110, 16, 13);
+
+    // ── Boots ─────────────────────────────────────────────────────────────────
+    sc.fillStyle = C('#0e0e0e');
+    sc.fillRect(9, 122, 20, 6); sc.fillRect(35, 122, 20, 6);
+    sc.fillStyle = C('#080808');                   // sole
+    sc.fillRect(8, 126, 22, 2); sc.fillRect(34, 126, 22, 2);
+    if (!hf) {
+      sc.fillStyle = '#1c1c1c';                    // lace lines
+      for (let i = 0; i < 3; i++) {
+        sc.fillRect(12, 122 + i * 2, 13, 1);
+        sc.fillRect(38, 122 + i * 2, 13, 1);
+      }
+    }
+  }
+
   // ─── Render: enemy ───────────────────────────────────────────────────────
   function renderEnemy() {
     if (!E.alive) return;
@@ -311,44 +482,37 @@
     if (!proj) return;
     const { tY, scX } = proj;
 
-    const sh = Math.max(1, (H / tY) | 0);
-    const sw = sh;
+    // Repaint sprite only when hit-flash state toggles
+    const hfNow = E.hitFlash > 0;
+    if (hfNow !== enemySpriteHitState) {
+      enemySpriteHitState = hfNow;
+      prerenderEnemy();
+    }
+
+    // Keep sprite aspect ratio: SW:SH = 64:128 = 1:2
+    const sh  = Math.max(1, (H / tY) | 0);
+    const sw  = Math.max(1, (sh * SW / SH) | 0);
+
     const x0 = Math.max(0, Math.floor(scX - sw / 2));
     const x1 = Math.min(W - 1, Math.floor(scX + sw / 2));
-    const y0 = Math.floor(HH - sh / 2);   // may be negative — handled below
+    const screenY = Math.floor(HH - sh / 2);
 
-    const hf = E.hitFlash > 0;
+    const drawY0 = Math.max(0, screenY);
+    const drawY1 = Math.min(H, screenY + sh);
+    const drawH  = drawY1 - drawY0;
+    if (drawH <= 0) return;
 
-    // Draw a 1-px wide vertical strip of the sprite, clamped to screen bounds
-    const strip = (col, color, r0, r1) => {
-      const a = Math.max(0, (y0 + sh * r0) | 0);
-      const b = Math.min(H - 1, (y0 + sh * r1) | 0);
-      if (b > a) { ctx.fillStyle = color; ctx.fillRect(col, a, 1, b - a); }
-    };
+    // Map visible screen rows back to sprite rows (handles vertical clipping)
+    const vT  = (drawY0 - screenY) / sh;
+    const vB  = (drawY1 - screenY) / sh;
+    const srcY = Math.floor(vT * SH);
+    const srcH = Math.max(1, Math.ceil((vB - vT) * SH));
 
     for (let c = x0; c <= x1; c++) {
       if (Z[c] < tY) continue;
-      const u = (c - (scX - sw / 2)) / sw;
-
-      // Head
-      if (u > 0.28 && u < 0.72)
-        strip(c, hf ? '#fff' : '#c8a46e', 0.0, 0.27);
-      // Neck
-      if (u > 0.4 && u < 0.6)
-        strip(c, hf ? '#fff' : '#a07050', 0.27, 0.32);
-      // Torso / gun arm
-      if (u > 0.2 && u < 0.8) {
-        if (u > 0.65 && u < 0.83)
-          strip(c, hf ? '#fff' : '#1a1a1a', 0.34, 0.58);  // gun arm
-        else
-          strip(c, hf ? '#fff' : '#8B0000', 0.32, 0.65);
-      }
-      // Legs
-      if ((u > 0.25 && u < 0.42) || (u > 0.58 && u < 0.75))
-        strip(c, hf ? '#fff' : '#1e1a40', 0.65, 0.88);
-      // Boots
-      if ((u > 0.26 && u < 0.41) || (u > 0.59 && u < 0.74))
-        strip(c, hf ? '#fff' : '#111', 0.88, 0.97);
+      const u    = (c - (scX - sw / 2)) / sw;
+      const srcX = Math.min(SW - 1, Math.floor(u * SW));
+      ctx.drawImage(spriteCanvas, srcX, srcY, 1, srcH, c, drawY0, 1, drawH);
     }
   }
 
@@ -370,16 +534,16 @@
 
   // ─── Render: HUD ─────────────────────────────────────────────────────────
   function renderHUD() {
-    // Red vignette on damage
+    // ── Damage vignette ──
     if (hitFlash > 0) {
-      const g = ctx.createRadialGradient(W/2, H/2, H * 0.25, W/2, H/2, H * 0.75);
+      const g = ctx.createRadialGradient(W/2, H/2, H * 0.2, W/2, H/2, H * 0.8);
       g.addColorStop(0, 'rgba(180,0,0,0)');
-      g.addColorStop(1, `rgba(180,0,0,${hitFlash * 0.055})`);
+      g.addColorStop(1, `rgba(180,0,0,${hitFlash * 0.065})`);
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, W, H);
     }
 
-    // Muzzle flash bloom
+    // ── Muzzle flash bloom ──
     if (muzzleFlash > 0) {
       ctx.fillStyle = `rgba(255,210,80,${muzzleFlash * 0.055})`;
       ctx.beginPath();
@@ -390,70 +554,219 @@
     drawGun();
     drawCrosshair();
 
-    // ── Player HP bar (bottom-left) ──
-    const barW = 180;
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    ctx.fillRect(10, H - 28, barW, 18);
-    const hpColor = P.hp > 60 ? '#22cc55' : P.hp > 30 ? '#ffaa00' : '#ff3333';
-    ctx.fillStyle = hpColor;
-    ctx.fillRect(12, H - 26, (P.hp / 100) * (barW - 4), 14);
-    ctx.fillStyle = '#ddd';
-    ctx.font = '11px Courier New';
-    ctx.fillText(`HP  ${P.hp}`, 18, H - 14);
+    // ════════════════════════════════════════════════════════
+    //  BOTTOM HUD PANEL
+    // ════════════════════════════════════════════════════════
+    const PNL_H = 46;
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(0, H - PNL_H, W, PNL_H);
+    // Panel top border line
+    ctx.fillStyle = '#2a2a2a';
+    ctx.fillRect(0, H - PNL_H, W, 1);
 
-    // ── Ammo (bottom-right) ──
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    ctx.fillRect(W - 120, H - 28, 110, 18);
-    ctx.fillStyle = P.ammo > 0 ? '#ddbb00' : '#aa3333';
-    ctx.font = '11px Courier New';
+    // ── Health section (left) ──────────────────────────────
+    const hpRatio = Math.max(0, P.hp / P.maxHp);
+    const hpBarW  = 180;
+    const hpColor = P.hp > 60 ? '#22cc55' : P.hp > 30 ? '#ffaa00' : '#ff2222';
+
+    // Label
+    ctx.fillStyle = '#888';
+    ctx.font = 'bold 9px Courier New';
+    ctx.fillText('HEALTH', 12, H - PNL_H + 12);
+
+    // Bar track
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(12, H - PNL_H + 15, hpBarW, 10);
+    // Bar fill
+    ctx.fillStyle = hpColor;
+    ctx.fillRect(12, H - PNL_H + 15, hpBarW * hpRatio, 10);
+    // Bar border
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(12, H - PNL_H + 15, hpBarW, 10);
+
+    // Numeric
+    ctx.fillStyle = '#eee';
+    ctx.font = 'bold 14px Courier New';
+    ctx.fillText(`${P.hp}`, 12 + hpBarW + 8, H - PNL_H + 25);
+
+    // Low-health pulse text
+    if (P.hp <= 30) {
+      const pulse = Math.sin(survivalTick * 0.18) * 0.5 + 0.5;
+      ctx.fillStyle = `rgba(255,50,50,${0.5 + pulse * 0.5})`;
+      ctx.font = 'bold 9px Courier New';
+      ctx.fillText('CRITICAL', 12, H - PNL_H + 40);
+    }
+
+    // ── Ammo section (right) ──────────────────────────────
+    const ammoX = W - 220;
+    ctx.fillStyle = '#888';
+    ctx.font = 'bold 9px Courier New';
     ctx.textAlign = 'right';
-    ctx.fillText(`AMMO  ${P.ammo}`, W - 14, H - 14);
+    ctx.fillText('AMMO', W - 12, H - PNL_H + 12);
     ctx.textAlign = 'left';
 
-    // ── Enemy HP bar (top-center) ──
+    // Big number
+    ctx.fillStyle = P.ammo > 0 ? '#ddbb00' : '#aa2222';
+    ctx.font = 'bold 22px Courier New';
+    ctx.textAlign = 'right';
+    ctx.fillText(String(P.ammo).padStart(2, '0'), W - 12, H - PNL_H + 36);
+    ctx.textAlign = 'left';
+
+    // Bullet-dot row (up to 10 dots)
+    const shown = Math.min(P.ammo, 20);
+    for (let i = 0; i < 20; i++) {
+      ctx.fillStyle = i < shown ? '#ddbb00' : '#2a2a2a';
+      ctx.fillRect(W - 220 + i * 10, H - PNL_H + 15, 7, 10);
+    }
+
+    // ── Score / timer (bottom centre) ─────────────────────
+    const secs   = (survivalTick / 60) | 0;
+    const mm     = String((secs / 60) | 0).padStart(2, '0');
+    const ss     = String(secs % 60).padStart(2, '0');
+
+    ctx.fillStyle = '#ffcc00';
+    ctx.font = 'bold 15px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText(`SCORE  ${P.score}`, W / 2, H - PNL_H + 20);
+    ctx.fillStyle = '#555';
+    ctx.font = '10px Courier New';
+    ctx.fillText(`${mm}:${ss}`, W / 2, H - PNL_H + 36);
+    ctx.textAlign = 'left';
+
+    // ════════════════════════════════════════════════════════
+    //  ENEMY BOSS BAR (top)
+    // ════════════════════════════════════════════════════════
     if (E.alive) {
-      ctx.fillStyle = 'rgba(0,0,0,0.5)';
-      ctx.fillRect(W/2 - 90, 10, 180, 18);
-      ctx.fillStyle = '#cc2222';
-      ctx.fillRect(W/2 - 88, 12, (E.hp / 100) * 176, 14);
-      ctx.fillStyle = '#ddd';
-      ctx.font = '11px Courier New';
+      const BW = 260, BH = 22;
+      const bx = W / 2 - BW / 2, by = 8;
+
+      // Background panel
+      ctx.fillStyle = 'rgba(0,0,0,0.72)';
+      ctx.fillRect(bx - 4, by - 4, BW + 8, BH + 18);
+      ctx.fillStyle = '#1a1a1a';
+      ctx.fillRect(bx, by + 12, BW, BH - 10);
+
+      // Bar fill — pulse red when attacking
+      const eRatio = E.hp / E.maxHp;
+      let barColor = '#cc2222';
+      if (E.st === 'attack') {
+        const p = Math.sin(survivalTick * 0.22) * 0.5 + 0.5;
+        barColor = `rgb(${180 + (p * 75) | 0},${(p * 10) | 0},${(p * 10) | 0})`;
+      }
+      ctx.fillStyle = barColor;
+      ctx.fillRect(bx, by + 12, BW * eRatio, BH - 10);
+      ctx.strokeStyle = '#3a1010';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx, by + 12, BW, BH - 10);
+
+      // Label
+      ctx.fillStyle = E.st === 'attack' ? '#ff4444' : '#cc4444';
+      ctx.font = 'bold 10px Courier New';
       ctx.textAlign = 'center';
-      ctx.fillText(`ENEMY  ${E.hp}`, W/2, 26);
+      ctx.fillText('HOSTILE', W / 2, by + 9);
+
+      // HP value
+      ctx.fillStyle = '#ccc';
+      ctx.font = '9px Courier New';
+      ctx.fillText(`${E.hp} / ${E.maxHp}`, W / 2, by + 26);
       ctx.textAlign = 'left';
     }
 
-    // ── Score (top-left) ──
+    // ════════════════════════════════════════════════════════
+    //  SCORE + TIMER (top-left)
+    // ════════════════════════════════════════════════════════
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(8, 8, 120, 28);
     ctx.fillStyle = '#ffcc00';
-    ctx.font = 'bold 13px Courier New';
-    ctx.fillText(`SCORE  ${P.score}`, 12, 26);
+    ctx.font = 'bold 12px Courier New';
+    ctx.fillText(`SCORE  ${P.score}`, 14, 23);
+    ctx.fillStyle = '#555';
+    ctx.font = '9px Courier New';
+    ctx.fillText(`TIME  ${mm}:${ss}`, 14, 32);
+
+    // ════════════════════════════════════════════════════════
+    //  DANGER INDICATOR
+    // ════════════════════════════════════════════════════════
+    if (dangerPulse > 0) {
+      const alpha = (dangerPulse / 60) * (Math.sin(survivalTick * 0.35) * 0.5 + 0.5);
+      // Screen edge flicker
+      ctx.strokeStyle = `rgba(255,0,0,${alpha * 0.6})`;
+      ctx.lineWidth = 6;
+      ctx.strokeRect(0, 0, W, H);
+      // DANGER text
+      ctx.fillStyle = `rgba(255,30,30,${alpha * 0.95})`;
+      ctx.font = `bold ${10 + (dangerPulse / 10) | 0}px Courier New`;
+      ctx.textAlign = 'center';
+      ctx.fillText('⚠ DANGER', W / 2, HH - 60);
+      ctx.textAlign = 'left';
+    }
 
     renderMinimap();
   }
 
   function drawGun() {
-    const gx = W / 2, gy = H;
-    const bob = muzzleFlash > 0 ? -20 : 0;
-    ctx.fillStyle = '#555'; ctx.fillRect(gx - 5, gy - 115 + bob, 10, 55); // barrel
-    ctx.fillStyle = '#444'; ctx.fillRect(gx - 9, gy -  65 + bob, 18, 28); // slide
-    ctx.fillStyle = '#383838'; ctx.fillRect(gx - 11, gy - 40 + bob, 22, 30); // body
-    ctx.fillStyle = '#2a2a2a'; ctx.fillRect(gx -  7, gy - 12 + bob, 14, 18); // grip
+    const gx  = W / 2, gy = H;
+    // Subtle idle bob
+    const idleBob = Math.sin(survivalTick * 0.04) * 2;
+    const bob     = muzzleFlash > 0 ? -22 : idleBob;
+
+    // Barrel
+    ctx.fillStyle = '#5a5a5a';
+    ctx.fillRect(gx - 5,  gy - 118 + bob, 10, 58);
+    // Slide
+    ctx.fillStyle = '#484848';
+    ctx.fillRect(gx - 10, gy -  66 + bob, 20, 30);
+    // Ejection port line
+    ctx.fillStyle = '#333';
+    ctx.fillRect(gx + 2,  gy -  60 + bob,  5,  8);
+    // Body
+    ctx.fillStyle = '#3a3a3a';
+    ctx.fillRect(gx - 12, gy -  40 + bob, 24, 32);
+    // Side serrations
+    ctx.fillStyle = '#2e2e2e';
+    for (let i = 0; i < 4; i++)
+      ctx.fillRect(gx - 11, gy - 38 + bob + i * 7, 4, 4);
+    // Grip
+    ctx.fillStyle = '#282828';
+    ctx.fillRect(gx -  8, gy -  11 + bob, 16, 20);
+    // Grip texture dots
+    ctx.fillStyle = '#1e1e1e';
+    for (let r = 0; r < 3; r++)
+      for (let c = 0; c < 2; c++)
+        ctx.fillRect(gx - 6 + c * 6, gy - 9 + bob + r * 5, 2, 3);
+    // Trigger guard
+    ctx.fillStyle = '#303030';
+    ctx.fillRect(gx - 4, gy - 14 + bob, 12, 5);
+
+    // Muzzle flash
     if (muzzleFlash > 0) {
-      ctx.fillStyle = `rgba(255,210,50,${muzzleFlash / 15})`;
-      ctx.fillRect(gx - 5, gy - 121 + bob, 10, 8);
+      const f = muzzleFlash / 12;
+      ctx.fillStyle = `rgba(255,230,80,${f})`;
+      ctx.fillRect(gx - 5, gy - 124 + bob, 10, 8);
+      ctx.fillStyle = `rgba(255,180,30,${f * 0.6})`;
+      ctx.fillRect(gx - 8, gy - 127 + bob, 16, 6);
     }
   }
 
   function drawCrosshair() {
-    const cx = W / 2, cy = HH;
-    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+    const cx  = W / 2, cy = HH;
+    // Gap opens while shooting cooldown is active
+    const gap = 4 + (P.sCool / 14) * 10;
+    const len = 10;
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(cx - 12, cy); ctx.lineTo(cx - 4, cy);
-    ctx.moveTo(cx +  4, cy); ctx.lineTo(cx + 12, cy);
-    ctx.moveTo(cx, cy - 12); ctx.lineTo(cx, cy - 4);
-    ctx.moveTo(cx, cy +  4); ctx.lineTo(cx, cy + 12);
+    ctx.moveTo(cx - gap - len, cy); ctx.lineTo(cx - gap, cy);
+    ctx.moveTo(cx + gap,       cy); ctx.lineTo(cx + gap + len, cy);
+    ctx.moveTo(cx, cy - gap - len); ctx.lineTo(cx, cy - gap);
+    ctx.moveTo(cx, cy + gap);       ctx.lineTo(cx, cy + gap + len);
     ctx.stroke();
+
+    // Centre dot
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillRect(cx - 1, cy - 1, 2, 2);
   }
 
   function renderMinimap() {
@@ -526,12 +839,14 @@
   // ─── Reset ───────────────────────────────────────────────────────────────
   function reset() {
     Object.assign(P, { x: 2.5, y: 2.5, a: 0, hp: 100, ammo: 50, sCool: 0, score: 0 });
-    Object.assign(E, { x: 17.5, y: 13.5, a: Math.PI, hp: 100, alive: true,
+    Object.assign(E, { x: 17.5, y: 13.5, a: Math.PI, hp: 150, alive: true,
                        st: 'patrol', sCool: 0, hitFlash: 0, ptTimer: 80 });
-    bullets = [];
-    hitFlash = 0;
-    muzzleFlash = 0;
-    state = 'playing';
+    bullets      = [];
+    hitFlash     = 0;
+    muzzleFlash  = 0;
+    survivalTick = 0;
+    dangerPulse  = 0;
+    state        = 'playing';
   }
 
   // ─── Main loop ───────────────────────────────────────────────────────────
@@ -549,6 +864,7 @@
     requestAnimationFrame(loop);
   }
 
+  prerenderEnemy();   // paint sprite before first frame
   loop();
   </script>
 </body>
